@@ -2,50 +2,57 @@ package com.zcode.hongguofix.hooks;
 
 import android.content.Context;
 
-import com.zcode.hongguofix.DanmakuFilterConfig;
 import com.zcode.hongguofix.LogUtils;
 import com.zcode.hongguofix.ReflectUtils;
 
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 
 import io.github.libxposed.api.XposedInterface;
 
 /**
  * Feature 1 — stop the grey-screen by forcing the GPU-composited texture path.
  *
- * <p>Decision chain in com.phoenix.read 7.4.5.32 (verified from decompiled Java and the raw smali,
- * which still carries the parameter names {@code context} / {@code forceTextureView}):
+ * <p>Decision chain (verified in 7.4.5.32 and 7.4.7.32; only the obfuscated names differ):
  * <pre>
- * ib5.y.s(FrameLayout)
- *   └ nb5.h.a(Context context, Boolean forceTextureView)   ← the only place a render type is chosen
- *       useTexture = VideoViewConfig.enableSurfaceView      (ssconfig "video_view_config_v613", default false)
- *                    || this.textureViewOnly                 (nb5.h ctor arg)
- *                    || forceTextureView                     (per-video, adapter.e5() → always false)
+ * player controller (ib5.y / sc5.y)
+ *   └ SurfaceHolderFactory#a(Context context, Boolean forceTextureView)   ← obfuscated: nb5.h / xc5.h
+ *       useTexture = VideoViewConfig.enableSurfaceView      ← read via VideoViewConfig.a.a()
+ *                    || textureViewOnly || forceTextureView
  *       if (VideoTTPlayerViewConfig.enableTTPlayerView && (!onlySurfaceView || !useTexture))
- *           new nb5.i(ctx, useTexture ? 2 : 1)   // TTPlayerView: 2 = TTTextureView, else TTSurfaceView
- *       else if (useTexture)  new nb5.t(ctx)     // "TextureViewHolder_"  → extends TextureView
- *       else                  new nb5.q(ctx)     // SurfaceView via getHolder()
+ *           new PlayerView(ctx, useTexture ? 2 : 1)     // TTPlayerView: 2 = TTTextureView
+ *       else if (useTexture)  new TextureVideoView(ctx)  // extends android.view.TextureView
+ *       else                  new SurfaceVideoView(ctx)  // extends android.view.SurfaceView
  * </pre>
- * With the shipped defaults (both flags false) the app never reaches TTPlayerView, which is
- * why hooks on TTPlayerView / isEnableSurfaceView() "install but are never called".
+ * A SurfaceView takes an exclusive DPU video overlay plane; on ColorOS 16 that overlay state
+ * machine intermittently produces a grey frame. A TextureView makes the frames go through GPU
+ * composition, which is exactly what "disable HW overlays" achieves manually.
  *
- * <p>A SurfaceView takes an exclusive DPU video overlay plane; on ColorOS 16 that overlay
- * state machine intermittently produces a grey frame. A TextureView makes the frames go
- * through GPU composition, which is exactly what "disable HW overlays" achieves manually.
- *
- * <p>The layers are independent and ordered by stability; a failure in one never blocks the next.
+ * <p><b>Why this version is stable across app updates.</b> The obfuscated names change on
+ * every release — between 7.4.5.32 and 7.4.7.32 the whole package was renamed {@code nb5.* → xc5.*}
+ * although the code did not change. This class therefore never names an obfuscated class.
+ * Every hook point below is a declaration R8 must keep:
+ * <ul>
+ *   <li>{@code VideoViewConfig} — Kotlin data class, property names kept;</li>
+ *   <li>{@code VideoViewConfig.a.a()} — the single accessor every caller uses to read the config;</li>
+ *   <li>{@code TTPlayerView} / {@code TTPlayerViewHelper} — public SDK classes.</li>
+ * </ul>
  */
 public final class RenderPathHook {
 
-    private static final String CLS_FACTORY = "nb5.h";
-    private static final String CLS_SETTINGS_PARSER = "vt4.a";
-
+    /** Unobfuscated Kotlin data class holding the player render settings. */
     private static final String CLS_VIEW_CONFIG =
             "com.dragon.read.component.shortvideo.api.config.ssconfig.VideoViewConfig";
+    /** Its nested {@code object a}, whose static {@code a()} returns the config singleton. */
+    private static final String CLS_VIEW_CONFIG_ACCESSOR = CLS_VIEW_CONFIG + "$a";
 
-    /** ssconfig key whose JSON field enableSurfaceView really means "enable TextureView". */
-    private static final String KEY_VIEW_CONFIG = "video_view_config_v613";
+    private static final String[] BOOL_FIELDS = {
+            "enableSurfaceView",
+            "surfacePositionListenerHook", "surfacePositionPostMain", "surfacePositionCheckValid",
+            "textureUpdateSurfaceHookAll", "textureUpdateSurfaceHookNull", "fixSetSurfaceTimeout",
+    };
 
     private static final String CLS_HELPER = "com.ss.ttm.player.TTPlayerViewHelper";
     private static final String CLS_VIEW = "com.ss.ttm.player.TTPlayerView";
@@ -54,10 +61,9 @@ public final class RenderPathHook {
     }
 
     public static boolean install(XposedInterface xposed, ClassLoader cl) {
-        boolean l1 = installL1(xposed, cl);
         boolean l0 = installL0(xposed, cl);
         boolean l2 = installL2(xposed, cl);
-        boolean any = l1 || l0 || l2;
+        boolean any = l0 || l2;
         if (!any) {
             LogUtils.fail("Feature1: no render-path target resolved; feature disabled");
         }
@@ -65,122 +71,118 @@ public final class RenderPathHook {
     }
 
     /**
-     * L1 — primary defence: the single decision point.
-     * {@code nb5.h#a(Context, Boolean)} → force the second argument to TRUE so
-     * {@code useTexture} is true whatever the settings say.
-     * Stability: MEDIUM (obfuscated class name, but the signature (Context, Boolean) → nb5.a is
-     * unambiguous and it has exactly two callers, both in the player).
-     */
-    private static boolean installL1(XposedInterface xposed, ClassLoader cl) {
-        Class<?> factory = ReflectUtils.findClass(CLS_FACTORY, cl);
-        if (factory == null) {
-            return false;
-        }
-        Method target = ReflectUtils.findMethod(factory, "a", Context.class, Boolean.class);
-        if (target == null) {
-            LogUtils.d("Feature1 L1 " + CLS_FACTORY + "#a(Context,Boolean) not found");
-            return false;
-        }
-        try {
-            xposed.hook(target).setId("f1-l1").intercept(chain -> {
-                Object[] args = chain.getArgs().toArray();
-                // The first parameter is the view's Context: hand it to the danmaku filter, whose
-                // settings live behind a ContentProvider and need one to be read.
-                if (args.length > 0 && args[0] instanceof Context) {
-                    DanmakuFilterConfig.get().bind((Context) args[0]);
-                }
-                // Parameter 1 is the per-video "use texture" request; make it true.
-                args[1] = Boolean.TRUE;
-                return chain.proceed(args);
-            });
-            LogUtils.resolve("Feature1 L1 " + CLS_FACTORY + "#a(Context,Boolean) stability=MEDIUM");
-            return true;
-        } catch (Throwable tr) {
-            LogUtils.fail("Feature1 L1 hook failed", tr);
-            return false;
-        }
-    }
-
-    /**
-     * L0 — settings entry: replace the player view config the moment it is parsed.
+     * L0 — primary defence and the stable one: the config accessor.
      *
-     * <p>The parser returns freshly deserialized objects whose fields are {@code final}, so the
-     * field values cannot be patched after the fact (that is what the old L3 tried). Instead a
-     * corrected instance is built with the public all-args constructor and returned in its place.
-     * Only {@code enableSurfaceView} is changed; every other field keeps its served value.
-     * Stability: MEDIUM (obfuscated class, stable signature, filtered by settings key).
+     * <p>{@code VideoViewConfig.a.a()} is the only way the app reads {@code VideoViewConfig}
+     * (verified: all 12 readers in 7.4.7.32 call it, including the surface-view factory and the
+     * SurfaceView subclass itself). We return a copy with {@code enableSurfaceView = true}; the
+     * field really means "enable TextureView" (see the factory formula above), so
+     * {@code useTexture} is true on every path.
+     *
+     * <p>The copy is built with the public 7-boolean constructor, preserving every other field as
+     * served. Stability: HIGH (no obfuscated name involved).
      */
     private static boolean installL0(XposedInterface xposed, ClassLoader cl) {
-        Class<?> parser = ReflectUtils.findClass(CLS_SETTINGS_PARSER, cl);
-        if (parser == null) {
-            LogUtils.d("Feature1 L0 " + CLS_SETTINGS_PARSER + " not present");
+        Class<?> accessor = ReflectUtils.findClass(CLS_VIEW_CONFIG_ACCESSOR, cl);
+        Class<?> cfg = ReflectUtils.findClass(CLS_VIEW_CONFIG, cl);
+        if (accessor == null || cfg == null) {
             return false;
         }
-        Class<?> viewCfg = ReflectUtils.findClass(CLS_VIEW_CONFIG, cl);
-        if (viewCfg == null) {
-            LogUtils.d("Feature1 L0 config class missing");
+        final Method get = ReflectUtils.findMethod(accessor, "a");
+        if (get == null || get.getReturnType() != cfg || (get.getModifiers() & Modifier.STATIC) == 0) {
+            LogUtils.d("Feature1 L0 " + CLS_VIEW_CONFIG_ACCESSOR + "#a() not found");
             return false;
         }
-        int n = 0;
-        // a(Object default, String key, boolean z) → Object
-        n += hookParser(xposed, ReflectUtils.findMethod(parser, "a", Object.class, String.class, boolean.class), viewCfg, 0, 1);
-        // b(String key, T default, boolean z) → T
-        n += hookParser(xposed, ReflectUtils.findMethod(parser, "b", String.class, Object.class, boolean.class), viewCfg, 1, 0);
-        if (n == 0) {
-            LogUtils.fail("Feature1 L0 " + CLS_SETTINGS_PARSER + " parser methods not found");
+        final Field[] fields = new Field[BOOL_FIELDS.length];
+        for (int i = 0; i < BOOL_FIELDS.length; i++) {
+            fields[i] = ReflectUtils.findField(cfg, BOOL_FIELDS[i]);
+            if (fields[i] == null || fields[i].getType() != boolean.class) {
+                LogUtils.d("Feature1 L0 field missing: " + BOOL_FIELDS[i]);
+                return false;
+            }
+        }
+        // Locate the 7-boolean constructor by shape rather than by name.
+        Constructor<?> ctor = null;
+        for (Constructor<?> c : cfg.getDeclaredConstructors()) {
+            Class<?>[] ps = c.getParameterTypes();
+            if (ps.length != fields.length) {
+                continue;
+            }
+            boolean allBool = true;
+            for (Class<?> p : ps) {
+                allBool &= p == boolean.class;
+            }
+            if (allBool) {
+                ctor = c;
+                break;
+            }
+        }
+        if (ctor == null) {
+            LogUtils.fail("Feature1 L0 " + CLS_VIEW_CONFIG + " has no (boolean x" + fields.length + ") constructor");
             return false;
         }
-        LogUtils.resolve("Feature1 L0 " + CLS_SETTINGS_PARSER + "#a/#b hooked=" + n + " stability=MEDIUM");
-        return true;
-    }
-
-    private static int hookParser(XposedInterface xposed, Method m, Class<?> viewCfg, int objIdx, int keyIdx) {
-        if (m == null) {
-            return 0;
-        }
+        final Constructor<?> ctor7 = ctor;
         try {
-            xposed.hook(m).setId("f1-l0-" + m.getName()).intercept(chain -> {
-                Object[] args = chain.getArgs().toArray();
-                Object result = chain.proceed(args);
+            xposed.hook(get).setId("f1-l0").intercept(chain -> {
+                Object result = chain.proceed();
                 try {
-                    Object patched = patchViewConfig(args[keyIdx], result == null ? args[objIdx] : result, viewCfg);
-                    return patched != null ? patched : result;
+                    return withTextureEnabled(result, ctor7, fields);
                 } catch (Throwable tr) {
                     LogUtils.fail("Feature1 L0 rewrite failed", tr);
                     return result;
                 }
             });
-            return 1;
+            LogUtils.resolve("Feature1 L0 " + CLS_VIEW_CONFIG_ACCESSOR + "#a() stability=HIGH");
+            return true;
         } catch (Throwable tr) {
-            LogUtils.fail("Feature1 L0 hook " + m.getName() + " failed", tr);
-            return 0;
+            LogUtils.fail("Feature1 L0 hook failed", tr);
+            return false;
         }
     }
 
-    /** Returns a corrected copy of VideoViewConfig, or null to leave the value alone. */
-    private static Object patchViewConfig(Object key, Object value, Class<?> viewCfg) {
-        if (!KEY_VIEW_CONFIG.equals(key) || value == null || !viewCfg.isInstance(value)) {
-            return null;
-        }
-        // enableSurfaceView, surfacePositionListenerHook, surfacePositionPostMain,
-        // surfacePositionCheckValid, textureUpdateSurfaceHookAll,
-        // textureUpdateSurfaceHookNull, fixSetSurfaceTimeout
-        return ReflectUtils.newInstance(viewCfg, new Class<?>[]{boolean.class, boolean.class,
-                        boolean.class, boolean.class, boolean.class, boolean.class, boolean.class},
-                Boolean.TRUE, bool(value, "surfacePositionListenerHook"), bool(value, "surfacePositionPostMain"),
-                bool(value, "surfacePositionCheckValid"), bool(value, "textureUpdateSurfaceHookAll"),
-                bool(value, "textureUpdateSurfaceHookNull"), bool(value, "fixSetSurfaceTimeout"));
-    }
+    /** Source config → patched copy. The Lazy hands out one instance, so this stays tiny. */
+    private static final java.util.Map<Object, Object> sPatched =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<Object, Object>());
 
-    private static boolean bool(Object o, String field) {
-        Object v = ReflectUtils.getFieldValue(o, field);
-        return v instanceof Boolean && (Boolean) v;
+    /**
+     * Returns a copy of the config with enableSurfaceView = true, or the original on failure.
+     * Readers call this accessor often (layout, attach, the view factory), so the copy is made
+     * once per distinct source object and reused.
+     */
+    private static Object withTextureEnabled(Object config, Constructor<?> ctor, Field[] fields) {
+        if (config == null) {
+            return config;
+        }
+        Object cached = sPatched.get(config);
+        if (cached != null) {
+            return cached;
+        }
+        Object[] args = new Object[fields.length];
+        // fields[] is in declaration order, which is the all-args constructor's parameter order.
+        for (int i = 0; i < fields.length; i++) {
+            try {
+                args[i] = i == 0 ? Boolean.TRUE : (Object) Boolean.valueOf(fields[i].getBoolean(config));
+            } catch (Throwable tr) {
+                return config; // leave the served config untouched rather than guessing
+            }
+        }
+        try {
+            Object copy = ctor.newInstance(args);
+            if (copy == null) {
+                return config;
+            }
+            sPatched.put(config, copy);
+            return copy;
+        } catch (Throwable tr) {
+            LogUtils.fail("Feature1 L0 construct failed", tr);
+            return config;
+        }
     }
 
     /**
-     * L2 — safety net for when the server turns TTPlayerView on: force the TTMobilePlayer
-     * view itself to a TTTextureView.
-     * Stability: HIGH (unobfuscated SDK class names and public signatures).
+     * L2 — safety net for when the server turns TTPlayerView on: force the TTMobilePlayer view
+     * itself to a TTTextureView. These are public SDK classes and keep their names.
+     * Stability: HIGH.
      */
     private static boolean installL2(XposedInterface xposed, ClassLoader cl) {
         boolean any = false;
@@ -204,7 +206,8 @@ public final class RenderPathHook {
                 Class<?>[] ps = c.getParameterTypes();
                 // (Context, int viewType, float, int) and (Context, LifeCycleCallback, int viewType, float, int)
                 boolean direct = ps.length == 4 && ps[0] == Context.class && ps[1] == int.class;
-                boolean withCb = ps.length == 5 && ps[0] == Context.class && ps[1] == cb && ps[2] == int.class;
+                boolean withCb = cb != null && ps.length == 5 && ps[0] == Context.class
+                        && ps[1] == cb && ps[2] == int.class;
                 if (!direct && !withCb) {
                     continue;
                 }

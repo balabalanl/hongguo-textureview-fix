@@ -1,13 +1,17 @@
 # 红果短剧修复（HongGuoTexFix）
 
-针对 **红果免费短剧 `com.phoenix.read` 7.4.5.32** 的 LSPosed 模块。
+针对 **红果免费短剧 `com.phoenix.read`** 的 LSPosed 模块。
 基于 **Modern Xposed API（libxposed 102）**。
+
+> **v2.1.1 起不再硬编码任何混淆名**。Hook 点全部落在未混淆的类/接口/属性上，
+> 已在 **7.4.5.32** 和 **7.4.7.32** 两个版本的 smali 上逐项核对；后续版本只要这些
+> 声明还在，模块无需改动即可继续工作。
 
 ## 支持环境
 
 | 项目 | 值 |
 |---|---|
-| 目标 App | `com.phoenix.read` 7.4.5.32（versionCode 74532） |
+| 目标 App | `com.phoenix.read`（已核对 7.4.5.32 / 7.4.7.32；不依赖版本号） |
 | 作用域 | `com.phoenix.read`（仅主进程） |
 | 模块 API | libxposed `minApiVersion=102` / `targetApiVersion=102` |
 | Android | 8.0 (API 26) ~ 16 (API 36) |
@@ -17,34 +21,41 @@
 
 ### 1. 修复播放灰屏
 
-**根因（7.4.5.32，已由反编译 + smali 字节码双重确认）**：
+**决策链**（7.4.5.32 与 7.4.7.32 逐字相同，仅混淆名不同）：
 
 ```
-ib5.y.s(FrameLayout)
-  └ nb5.h.a(Context context, Boolean forceTextureView)   ← 唯一的渲染方式决策点
-      useTexture = VideoViewConfig.enableSurfaceView          （ssconfig "video_view_config_v613"，默认 false）
-                   || this.textureViewOnly                     （nb5.h 构造参数）
-                   || forceTextureView                         （按视频，adapter.e5() 恒 false）
+player controller (ib5.y / sc5.y)
+  └ SurfaceHolderFactory#a(Context context, Boolean forceTextureView)   ← 混淆名：nb5.h / xc5.h
+      useTexture = VideoViewConfig.enableSurfaceView      ← 通过 VideoViewConfig.a.a() 读取
+                   || textureViewOnly
+                   || forceTextureView
       if (VideoTTPlayerViewConfig.enableTTPlayerView && (!onlySurfaceView || !useTexture))
-          new nb5.i(ctx, useTexture ? 2 : 1)   // TTPlayerView：2 = TTTextureView
-      else if (useTexture)  new nb5.t(ctx)     // "TextureViewHolder_"，继承 TextureView
-      else                  new nb5.q(ctx)     // 继承 SurfaceView（独占 DPU 视频叠加层）
+          new PlayerView(ctx, useTexture ? 2 : 1)   // TTPlayerView：2 = TTTextureView
+      else if (useTexture)  new TextureVideoView(ctx) // "TextureViewHolder_"，继承 TextureView
+      else                  new SurfaceVideoView(ctx) // 继承 SurfaceView（独占 DPU 视频叠加层）
 ```
 
-默认配置下 `useTexture = false` → 走 `nb5.q`（SurfaceView）→ 独占 DPU 叠加层 →
-ColorOS 16 间歇性灰屏。改走 TextureView 后帧经 GPU 合成，等同于手动「停用 HW 叠加层」。
+默认配置下 `useTexture = false` → 走 SurfaceView → 独占 DPU 叠加层 → ColorOS 16 间歇性灰屏。
+改走 TextureView 后帧经 GPU 合成，等同于手动「停用 HW 叠加层」。
 
-> **v2.0.0 为什么失效**：旧版 hook 的是 `TTPlayerView` / `isEnableSurfaceView` / `fq4.a`，
-> 这几处在新版的默认配置下**根本不会被调用**（`enableTTPlayerView=false` 时不进 TTPlayerView
-> 分支），而且配置解析入口已从 `fq4.a` 改名到 `vt4.a`。
-
-**三层防线**（逐层独立，任一层失败不影响其他层）：
+**防线**（逐层独立，任一层失败不影响其他层）：
 
 | 层 | Hook 目标 | 稳定性 | 作用 |
 |---|---|---|---|
-| L1 | `nb5.h#a(Context, Boolean)` | MEDIUM | 把 `forceTextureView` 参数强制为 `true`，主防线 |
-| L0 | `vt4.a#a(Object,String,boolean)` / `b(String,T,boolean)` | MEDIUM | 在 ssconfig 解析时把 `video_view_config_v613` 的 `enableSurfaceView` 置为 `true` |
-| L2 | `TTPlayerViewHelper#isEnableSurfaceView(Context)` / `TTPlayerView#<init>` | HIGH | 服务端若开启 TTPlayerView，仍强制 TTTextureView |
+| L0 | `VideoViewConfig$a#a()` | **HIGH** | 所有读取渲染配置的调用（7.4.7.32 中共 12 处）的唯一入口。返回 `enableSurfaceView = true` 的副本，`useTexture` 在源头恒为 true |
+| L2 | `TTPlayerViewHelper#isEnableSurfaceView(Context)` / `TTPlayerView#<init>` | **HIGH** | 服务端若开启 TTPlayerView，仍强制 TTTextureView（SDK 公开类） |
+
+**为什么不会再「一更新就失效」**
+
+| 版本 | 工厂类 | 播放器控制器 | 配置读取入口 |
+|---|---|---|---|
+| 7.4.5.32 | `nb5.h` | `ib5.y` | `VideoViewConfig$a#a()` |
+| 7.4.7.32 | `xc5.h` | `sc5.y` | `VideoViewConfig$a#a()` |
+
+两个版本之间播放器代码逻辑一行没变，但整个包的混淆字母平移了。v2.0.0 / v2.1.0 把
+`nb5.h`、`fq4.a`、`vt4.a` 这类名字写死在代码里，等于把版本号刻进了模块。v2.1.1 改为只依赖
+R8 必须保留的声明：Kotlin data class 的属性名、嵌套 `object` 的公开方法、覆写接口的方法名、
+SDK 公开类。
 
 ### 2. 弹幕过滤
 
@@ -56,29 +67,29 @@ ColorOS 16 间歇性灰屏。改走 TextureView 后帧经 GPU 合成，等同于
 | **关键词过滤** | 弹幕包含任一关键词即不显示。匹配时忽略大小写、空格、全角/半角差异（`加 微 信` ≡ `加微信`，`ＡＢＣ` ≡ `abc`） | 开 |
 | **重复刷屏折叠** | 同一内容在滑动时间窗内重复出现达到阈值后，只保留前 N 条 | 窗口 10 s，阈值 4 次，保留 1 条 |
 
-**数据流与 Hook 点**：
+**数据流与 Hook 点**（两个版本的数据流相同，括号内为 7.4.5.32 → 7.4.7.32 的混淆名变化）：
 
 ```
-DanmakuRequestHelper.b(timeMs, from, cursor, cb)        ← 网络：按时间窗分页拉取
-  └ DanmakuDataRepository.e(start, end, List<VideoDanmaku>)
-      └ p(Long, Long, List)     已举报 ID → 按 ID 去重 → 合并
-          └ v(List)             重建全量快照   ← ★ L1：关键词 + 重复折叠
-DanmakuDataRepository.f(long)  按播放进度取出到点的弹幕
-  └ engine.s1.c(long)          逐条投递
-      └ DDanmakuEngine.p(List)                ← ★ L2：关键词兜底
+DanmakuRequestHelper.b(timeMs, from, cursor, cb)        ← 网络：按时间窗分页
+  └ DanmakuDataRepository.h(old, new, start, end)        (e → h)  onNewDanmakuDataArrived
+      └ merge: 已举报 ID / 按 ID 去重 / 合并到全量快照    (p → s)
+KmpVideoDanmakuController.c(playheadMs)                 (engine.s1 → KmpVideoDanmakuController)
+  └ DanmakuDataRepository.f(long)                       ★ L1：接口方法，名字不可混淆
+      └ DDanmakuEngine.p(List)                          ★ L2：按泛型签名定位
           └ DDanmakuRLScrollLayer → Compose 绘制
 ```
 
-`v(List)` 是全量快照的唯一重建入口，所有入库路径（`p` / `r` / `b` / `x` / `release`）都经过它，
-所以在这里过滤，屏幕层、弹幕列表页和引擎看到的数据完全一致。重复折叠需要看到全量
-历史，因此只在 L1 做；引擎投递是逐条到达的，L2 只做关键词。
+L1 是「按播放进度取到点弹幕」的唯一读出口，每次返回新列表，在这里过滤既不碰仓库内部状态，
+被剔除的弹幕也永远进不了引擎。重复折叠需要看到全部历史，因此在 L1 做；引擎投递是逐条
+到达的，L2 只做关键词。L2 的定位规则：引擎类里唯一满足 `(List<? extends T>) → List<T>`
+（入参与返回的元素类型相同）的方法。
 
 **与官方「屏蔽词」的关系**：红果自带屏蔽词功能（`DanmakuBlockedWordDataCenter`），
 但它是简单子串匹配、受 ssconfig 开关控制，且**完全不处理重复刷屏**。本模块的规则独立于官方设置，两者可同时生效。
 
 ## 安装
 
-1. 安装 [release/hongguofix-2.1.0.apk](release/hongguofix-2.1.0.apk)（与 v2.0.0 同一签名，可直接覆盖）
+1. 安装 [release/hongguofix-2.1.1.apk](release/hongguofix-2.1.1.apk)（与 v2.0.0 同一签名，可直接覆盖）
 2. 在 LSPosed 管理器中启用模块
 3. **勾选作用域 `com.phoenix.read`** ← 最容易漏
 4. 强制停止红果短剧后重新打开
@@ -96,17 +107,20 @@ adb logcat | grep HongguoTexFix        # Linux / macOS
 生效标志示例：
 
 ```text
+[INIT]    target versionName=7.4.7.32 versionCode=74732 android=36 brand=OnePlus ...
+
 # 功能一
-[RESOLVE] Feature1 L1 nb5.h#a(Context,Boolean) stability=MEDIUM
+[RESOLVE] Feature1 L0 com.dragon.read.component.shortvideo.api.config.ssconfig.VideoViewConfig$a#a() stability=HIGH
+[RESOLVE] Feature1 L2 com.ss.ttm.player.TTPlayerViewHelper#isEnableSurfaceView(Context) stability=HIGH
 
 # 功能二
-[RESOLVE] Feature2 L1 com.dragon.community.kmp_video_danmaku.repository.DanmakuDataRepository#v(List) stability=MEDIUM
-[RESOLVE] Feature2 VideoDanmaku fields id=true text=true time=true
-[INIT]    Feature2 config: enabled=true keyword=true(2 words) flood=true(window=10000ms count=4 keep=1) v1
-[CALL]    L1 snapshot 120 -> 97
+[RESOLVE] Feature2 L1 ...DanmakuDataRepository#f(long) stability=HIGH [name:VideoDanmaku.c/d/y]
+[RESOLVE] Feature2 L2 ...DDanmakuEngine#p(List) stability=MEDIUM [shape:...]
+[CALL]    L1 due list 120 -> 97
 ```
 
-若看到 `fields id=false`，说明目标 App 版本的 `VideoDanmaku` 字段名已变化，模块会安全地不安装该 Hook。
+第一行会打印设备上实际安装的红果版本——分析用的 APK 必须和它一致，否则混淆名全对不上
+（v2.1.0 就是栽在这里）。若某层显示 `[FAIL]`，模块会跳过该层而不乱 Hook，把那几行日志发我即可定位。
 
 ## 构建
 
@@ -213,10 +227,14 @@ for (word : blockedWords) if (text.contains(word, ignoreCase=true)) return true;
 
 ## 已知限制
 
-- 弹幕的**重复折叠**基于文本完全相同（规范化后）；近似文本（如「前方高能」与「前方高能！！」）不视为重复
+- 重复折叠基于文本完全相同（规范化后）；近似文本（如「前方高能」与「前方高能！！」）不视为重复
 - 自己发送的弹幕若命中关键词或重复规则同样会被过滤
-- 过滤只作用于 KMP 弹幕引擎路径；若红果切回旧 `MeteorDanmakuEngineAdapter`，L2 兜底仍做关键词过滤，但重复折叠不生效
-- App 更新后混淆名（`nb5.h`、`vt4.a`、`v`/`p`）可能变化；模块找不到目标时会安全地不安装，日志会给出 `[FAIL]`
+- `VideoDanmaku` 的 `c`/`d`/`y` 是 Kotlin 编译器分配的字段名，7.4.5.32 与 7.4.7.32 一致。
+  若某版本改了这三个名字，L1 会报 `[FAIL]` 并跳过（不会猜，因为 id 和 text 都是 String，
+  按类型无法区分）——届时需要重新分析一次
+- `DDanmakuEngine#p` 的方法名是混淆的，模块用泛型签名定位；若引擎接口重写导致规则不唯一，
+  L2 会跳过，L1 不受影响
+- 过滤只作用于 KMP 弹幕引擎路径
 
 ## 免责声明
 

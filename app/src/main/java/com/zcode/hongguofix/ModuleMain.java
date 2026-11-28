@@ -25,7 +25,7 @@ public class ModuleMain extends XposedModule {
     private static final String TARGET = "com.phoenix.read";
 
     /** 模块版本，与 build.gradle.kts 保持一致，便于日志核对。 */
-    public static final String MODULE_VERSION = "2.1.0";
+    public static final String MODULE_VERSION = "2.1.1";
 
     private volatile boolean mInstalled;
     private volatile String mProcessName = "unknown";
@@ -80,7 +80,9 @@ public class ModuleMain extends XposedModule {
             return;
         }
 
-        LogUtils.init("target versionName=" + safeVersionName(param)
+        // Always print the target version: a mismatch between the APK that was analysed and the
+        // build on the device is the first thing to rule out when hooks do not resolve.
+        LogUtils.init("target " + targetVersion(cl, pkg)
                 + " android=" + android.os.Build.VERSION.SDK_INT
                 + " brand=" + android.os.Build.BRAND
                 + " hardware=" + android.os.Build.HARDWARE
@@ -97,6 +99,26 @@ public class ModuleMain extends XposedModule {
         LogUtils.init("all features processed");
     }
 
+    /**
+     * "versionName=… versionCode=…" of the target, read through the app's own Application as soon
+     * as one exists. {@code param.getApplicationInfo()} is the target's info but its versionName
+     * field is not populated at this stage, which is why this goes through PackageManager.
+     */
+    private static String targetVersion(ClassLoader cl, String pkg) {
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread", false, cl);
+            android.app.Application app = (android.app.Application) at.getMethod("currentApplication").invoke(null);
+            if (app == null) {
+                return "versionName=unknown(no Application yet)";
+            }
+            android.content.pm.PackageInfo info = app.getPackageManager().getPackageInfo(pkg, 0);
+            // longVersionCode exists from API 28; versionCode is the low 32 bits and is enough here.
+            return "versionName=" + info.versionName + " versionCode=" + info.versionCode;
+        } catch (Throwable tr) {
+            return "versionName=unknown(" + tr.getClass().getSimpleName() + ")";
+        }
+    }
+
     private String safeFrameworkName() {
         try {
             return getFrameworkName() + "/" + getFrameworkVersion();
@@ -110,18 +132,6 @@ public class ModuleMain extends XposedModule {
             return getApiVersion();
         } catch (Throwable tr) {
             return -1;
-        }
-    }
-
-    /** versionName is a hidden field at compile time; read it reflectively. */
-    private static String safeVersionName(XposedModuleInterface.PackageReadyParam param) {
-        try {
-            Object info = param.getApplicationInfo();
-            java.lang.reflect.Field f = android.content.pm.ApplicationInfo.class.getField("versionName");
-            Object v = f.get(info);
-            return v == null ? "unknown" : String.valueOf(v);
-        } catch (Throwable tr) {
-            return "unknown";
         }
     }
 }
