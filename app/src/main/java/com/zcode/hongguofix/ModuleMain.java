@@ -2,8 +2,7 @@ package com.zcode.hongguofix;
 
 import androidx.annotation.NonNull;
 
-import com.zcode.hongguofix.hooks.DoubleTapCommentHook;
-import com.zcode.hongguofix.hooks.PendantBlocker;
+import com.zcode.hongguofix.hooks.DanmakuFilterHook;
 import com.zcode.hongguofix.hooks.RenderPathHook;
 
 import io.github.libxposed.api.XposedModule;
@@ -12,11 +11,10 @@ import io.github.libxposed.api.XposedModuleInterface;
 /**
  * Entry point for the 红果短剧 (com.phoenix.read) fix module.
  *
- * <p>Three independent features:
+ * <p>Two independent features:
  * <ol>
  *   <li>Render-path fix (grey screen) — force the GPU-composited texture path.</li>
- *   <li>Double-tap opens comments instead of liking.</li>
- *   <li>In-player red-packet floating window becomes dismissible.</li>
+ *   <li>Danmaku filter — drop keyword matches and repeated flood comments.</li>
  * </ol>
  *
  * <p>Every feature is isolated by FeatureGuard: one failing feature never
@@ -27,7 +25,7 @@ public class ModuleMain extends XposedModule {
     private static final String TARGET = "com.phoenix.read";
 
     /** 模块版本，与 build.gradle.kts 保持一致，便于日志核对。 */
-    public static final String MODULE_VERSION = "2.0.0";
+    public static final String MODULE_VERSION = "2.1.0";
 
     private volatile boolean mInstalled;
     private volatile String mProcessName = "unknown";
@@ -92,11 +90,8 @@ public class ModuleMain extends XposedModule {
         // ---- Feature 1: render path (grey screen) ----
         FeatureGuard.install("Feature1.renderPath", () -> RenderPathHook.install(this, cl));
 
-        // ---- Feature 2: double-tap -> comments ----
-        FeatureGuard.install("Feature2.doubleTapComment", () -> DoubleTapCommentHook.install(this, cl));
-
-        // ---- Feature 3: 屏蔽红包悬浮窗（移植自白果助手 HidePendant，五层冗余） ----
-        FeatureGuard.install("Feature3.pendantBlocker", () -> PendantBlocker.install(this, cl));
+        // ---- Feature 2: danmaku filter (keywords + flood collapsing) ----
+        FeatureGuard.install("Feature2.danmakuFilter", () -> DanmakuFilterHook.install(this, cl));
 
         mInstalled = true;
         LogUtils.init("all features processed");

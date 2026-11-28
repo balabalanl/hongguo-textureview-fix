@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">红果修复</string>
+    <string name="xposed_description">红果短剧修复：纹理渲染规避灰屏 / 弹幕过滤（关键词 + 重复刷屏）</string>
+</resources>

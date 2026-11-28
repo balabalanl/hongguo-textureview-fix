@@ -10,8 +10,8 @@ android {
         applicationId = "com.zcode.hongguofix"
         minSdk = 26
         targetSdk = 36
-        versionCode = 10
-        versionName = "2.0.0"
+        versionCode = 11
+        versionName = "2.1.0"
     }
 
     buildTypes {
@@ -44,4 +44,5 @@ android {
 dependencies {
     compileOnly("io.github.libxposed:api:102.0.0")
     compileOnly("androidx.annotation:annotation:1.9.1")
+    testImplementation("junit:junit:4.13.2")
 }

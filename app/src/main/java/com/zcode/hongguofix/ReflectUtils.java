@@ -163,6 +163,17 @@ public final class ReflectUtils {
         }
     }
 
+    /** Calls the public constructor matching the exact parameter types. */
+    public static Object newInstance(Class<?> cls, Class<?>[] types, Object... args) {
+        try {
+            return cls.getConstructor(types).newInstance(args);
+        } catch (Throwable tr) {
+            LogUtils.d("[RESOLVE] construct failed " + cls.getName() + signature(types)
+                    + " (" + tr.getClass().getSimpleName() + ")");
+            return null;
+        }
+    }
+
     public static String signature(Class<?>[] params) {
         if (params == null || params.length == 0) {
             return "()";
